@@ -1,8 +1,16 @@
 // SQLite 数据库初始化
 const Database = require('better-sqlite3');
 const path = require('path');
+const fs = require('fs');
 
-const dbPath = path.join(__dirname, 'data', 'ns-card.db');
+// 支持 DB_PATH 环境变量，便于在独立测试库上验证（默认走 server/data/ns-card.db）
+const dbPath = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.join(__dirname, 'data', 'ns-card.db');
+
+// 确保数据库所在目录存在
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
 const db = new Database(dbPath);
 
 // 启用 WAL 模式以提升并发性能

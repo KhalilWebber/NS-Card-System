@@ -8,9 +8,30 @@ require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+const IS_PROD = process.env.NODE_ENV === 'production';
 
-// 中间件
-app.use(cors());
+// CORS 配置：
+// - 开发环境放行所有来源，方便本地前后端联调
+// - 生产环境仅允许 CORS_ORIGINS 环境变量声明的白名单（逗号分隔）
+const allowedOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
+if (IS_PROD && allowedOrigins.length === 0) {
+  console.warn('[WARN] 生产环境未配置 CORS_ORIGINS，所有跨域请求都会被拒绝。');
+}
+
+app.use(cors({
+  origin(origin, callback) {
+    // 无 Origin 头（同源请求、curl、服务端调用）直接放行
+    if (!origin) return callback(null, true);
+    if (!IS_PROD) return callback(null, true);
+    if (allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error(`CORS 拒绝来源: ${origin}`));
+  },
+  credentials: true,
+}));
 app.use(express.json());
 
 // 路由
@@ -30,6 +51,10 @@ app.use('/uploads', express.static(path.join(__dirname, 'data', 'uploads')));
 
 // 错误处理
 app.use((err, req, res, next) => {
+  // CORS 拒绝单独返回 403，避免混入 500 掩盖真实错误
+  if (err && err.message && err.message.startsWith('CORS')) {
+    return res.status(403).json({ error: '跨域来源不被允许' });
+  }
   console.error(err);
   res.status(500).json({ error: '服务器内部错误' });
 });
