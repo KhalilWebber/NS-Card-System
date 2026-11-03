@@ -15,14 +15,16 @@ const router = express.Router();
 // rejected      - 被拒绝
 // cancelled     - 已取消
 
-// 发送系统消息的辅助函数
-function sendMessage(userId, type, title, content, relatedId = null) {
-  db.prepare(
+// 发送系统消息的辅助函数（接受 db 参数以便在事务内发送）
+function sendMessage(userId, type, title, content, relatedId = null, database = db) {
+  database.prepare(
     'INSERT INTO messages (user_id, type, title, content, related_id) VALUES (?, ?, ?, ?, ?)'
   ).run(userId, type, title, content, relatedId);
 }
 
 // 申请借阅
+// 事务保护：SELECT 卡带状态 → 检查 self pending → INSERT 在同一事务内
+// 利用 better-sqlite3 同步 + WAL，事务天然串行避免竞态
 router.post('/request', auth, (req, res) => {
   const { card_id, initial_message } = req.body;
 
@@ -30,62 +32,85 @@ router.post('/request', auth, (req, res) => {
     return res.status(400).json({ error: '缺少卡带 ID' });
   }
 
-  const card = db.prepare('SELECT * FROM cards WHERE id = ?').get(card_id);
-  if (!card) {
-    return res.status(404).json({ error: '卡带不存在' });
+  const tryInsert = db.transaction((cardId, userId, initialMsg) => {
+    const card = db.prepare('SELECT * FROM cards WHERE id = ?').get(cardId);
+    if (!card) return { error: '卡带不存在', code: 404 };
+    if (card.owner_id === userId) return { error: '不能借自己的卡带', code: 400 };
+    // 原子判断：只有 available 时允许新建申请。
+    // 已借出 = 明确拒绝；否则（available）允许，BR-01 允许多 pending
+    if (card.status === 'borrowed') return { error: '卡带已被借出', code: 400 };
+
+    const pending = db.prepare(
+      "SELECT * FROM borrow_records WHERE card_id = ? AND applicant_id = ? AND status IN ('pending', 'agreed', 'delivering', 'borrowed', 'return_pending')"
+    ).get(cardId, userId);
+    if (pending) return { error: '你已经申请过这张卡带', code: 400 };
+
+    const expireAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+    const result = db.prepare(
+      `INSERT INTO borrow_records (card_id, applicant_id, owner_id, initial_message, expire_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(cardId, userId, card.owner_id, initialMsg || null, expireAt);
+
+    if (initialMsg) {
+      db.prepare('INSERT INTO borrow_messages (record_id, sender_id, content) VALUES (?, ?, ?)')
+        .run(result.lastInsertRowid, userId, initialMsg);
+    }
+
+    sendMessage(card.owner_id, 'borrow_request', '收到借阅申请',
+      `有人想借你的卡带，快去看看吧！`, result.lastInsertRowid, db);
+
+    return { recordId: result.lastInsertRowid };
+  });
+
+  const result = tryInsert(card_id, req.user.id, initial_message || null);
+
+  if (result.error) {
+    return res.status(result.code).json({ error: result.error });
   }
-  if (card.owner_id === req.user.id) {
-    return res.status(400).json({ error: '不能借自己的卡带' });
-  }
-  if (card.status === 'borrowed') {
-    return res.status(400).json({ error: '卡带已被借出' });
-  }
 
-  // 检查是否有未结束的申请
-  const pending = db.prepare(
-    "SELECT * FROM borrow_records WHERE card_id = ? AND applicant_id = ? AND status IN ('pending', 'agreed', 'delivering', 'borrowed', 'return_pending')"
-  ).get(card_id, req.user.id);
-  if (pending) {
-    return res.status(400).json({ error: '你已经申请过这张卡带' });
-  }
-
-  // 创建借阅记录，3天过期
-  const expireAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
-  const result = db.prepare(
-    `INSERT INTO borrow_records (card_id, applicant_id, owner_id, initial_message, expire_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(card_id, req.user.id, card.owner_id, initial_message || null, expireAt);
-
-  const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(result.lastInsertRowid);
-
-  // 如果有留言，保存到留言表
-  if (initial_message) {
-    db.prepare('INSERT INTO borrow_messages (record_id, sender_id, content) VALUES (?, ?, ?)')
-      .run(result.lastInsertRowid, req.user.id, initial_message);
-  }
-
-  // 通知持有人
-  sendMessage(card.owner_id, 'borrow_request', '收到借阅申请',
-    `有人想借你的卡带，快去看看吧！`, result.lastInsertRowid);
-
+  const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(result.recordId);
   res.status(201).json(record);
 });
 
 // 持有人同意申请
+// 事务内：同意主申请 + 同卡其他 pending 自动失效（BR-01 约束）+ 批量消息通知
 router.post('/:id/agree', auth, (req, res) => {
-  const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(req.params.id);
-  if (!record) return res.status(404).json({ error: '记录不存在' });
-  if (record.owner_id !== req.user.id) return res.status(403).json({ error: '无权操作' });
-  if (record.status !== 'pending') return res.status(400).json({ error: '当前状态无法同意' });
+  const recordId = req.params.id;
 
-  db.prepare("UPDATE borrow_records SET status = 'agreed', agreed_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .run(record.id);
+  const txResult = db.transaction((rid, ownerId) => {
+    const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(rid);
+    if (!record) return { error: '记录不存在', code: 404 };
+    if (record.owner_id !== ownerId) return { error: '无权操作', code: 403 };
+    if (record.status !== 'pending') return { error: '当前状态无法同意', code: 400 };
 
-  // 通知申请人
-  sendMessage(record.applicant_id, 'borrow_agreed', '借阅申请已同意',
-    `持有人同意了你的借阅申请，快去联系交付吧！`, record.id);
+    // 同意主申请
+    db.prepare("UPDATE borrow_records SET status = 'agreed', agreed_at = CURRENT_TIMESTAMP WHERE id = ?")
+      .run(rid);
 
-  res.json({ success: true });
+    // BR-01 自动失效同卡其他 pending 申请
+    const competitors = db.prepare(
+      "UPDATE borrow_records SET status = 'cancelled' WHERE card_id = ? AND id != ? AND status = 'pending'"
+    ).run(record.card_id, rid);
+
+    // 给被失效的申请人发通知（注意：better-sqlite3 的 run().changes 是受影响行数）
+    const victims = db.prepare(
+      "SELECT id, applicant_id FROM borrow_records WHERE card_id = ? AND id != ? AND status = 'cancelled'"
+    ).all(record.card_id, rid);
+    victims.forEach(v => {
+      sendMessage(v.applicant_id, 'borrow_cancelled', '借阅申请已取消',
+        `持有人已同意了另一份申请，你的申请自动取消。`, v.id, db);
+    });
+
+    // 给申请人发同意通知
+    sendMessage(record.applicant_id, 'borrow_agreed', '借阅申请已同意',
+      `持有人同意了你的借阅申请，快去联系交付吧！`, rid, db);
+
+    return { affectedOthers: competitors.changes || victims.length };
+  })(recordId, req.user.id);
+
+  if (txResult.error) return res.status(txResult.code).json({ error: txResult.error });
+
+  res.json({ success: true, cancelledOthers: txResult.affectedOthers });
 });
 
 // 持有人拒绝申请
@@ -105,23 +130,26 @@ router.post('/:id/reject', auth, (req, res) => {
 });
 
 // 申请人或持有人确认已交接 -> 进入已借出
+// 事务内同时更新 borrow_records 与 cards，保证不会出现"记录已借出但卡带还 available"的状态漂移
 router.post('/:id/confirm-deliver', auth, (req, res) => {
-  const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(req.params.id);
-  if (!record) return res.status(404).json({ error: '记录不存在' });
-  if (![record.applicant_id, record.owner_id].includes(req.user.id)) return res.status(403).json({ error: '无权操作' });
-  if (!['agreed', 'delivering'].includes(record.status)) return res.status(400).json({ error: '当前状态无法确认交付' });
+  const txResult = db.transaction((rid, uid) => {
+    const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(rid);
+    if (!record) return { error: '记录不存在', code: 404 };
+    if (![record.applicant_id, record.owner_id].includes(uid)) return { error: '无权操作', code: 403 };
+    if (!['agreed', 'delivering'].includes(record.status)) return { error: '当前状态无法确认交付', code: 400 };
 
-  db.prepare(`UPDATE borrow_records SET status = 'borrowed', delivered_at = CURRENT_TIMESTAMP WHERE id = ?`)
-    .run(record.id);
+    db.prepare(`UPDATE borrow_records SET status = 'borrowed', delivered_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .run(rid);
+    db.prepare("UPDATE cards SET status = 'borrowed' WHERE id = ?").run(record.card_id);
 
-  // 更新卡带状态
-  db.prepare("UPDATE cards SET status = 'borrowed' WHERE id = ?").run(record.card_id);
+    const otherId = uid === record.applicant_id ? record.owner_id : record.applicant_id;
+    sendMessage(otherId, 'borrowed', '卡带已交付',
+      `卡带已确认交付，开始使用吧！`, rid, db);
 
-  // 通知对方
-  const otherId = req.user.id === record.applicant_id ? record.owner_id : record.applicant_id;
-  sendMessage(otherId, 'borrowed', '卡带已交付',
-    `卡带已确认交付，开始使用吧！`, record.id);
+    return { ok: true };
+  })(req.params.id, req.user.id);
 
+  if (txResult.error) return res.status(txResult.code).json({ error: txResult.error });
   res.json({ success: true });
 });
 
@@ -143,22 +171,25 @@ router.post('/:id/request-return', auth, (req, res) => {
 });
 
 // 持有人确认收到卡带 -> 完成
+// 事务内同时更新 borrow_records 与 cards，保证卡带与记录状态一致
 router.post('/:id/confirm-return', auth, (req, res) => {
-  const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(req.params.id);
-  if (!record) return res.status(404).json({ error: '记录不存在' });
-  if (record.owner_id !== req.user.id) return res.status(403).json({ error: '无权操作' });
-  if (record.status !== 'return_pending') return res.status(400).json({ error: '当前状态无法确认归还' });
+  const txResult = db.transaction((rid, uid) => {
+    const record = db.prepare('SELECT * FROM borrow_records WHERE id = ?').get(rid);
+    if (!record) return { error: '记录不存在', code: 404 };
+    if (record.owner_id !== uid) return { error: '无权操作', code: 403 };
+    if (record.status !== 'return_pending') return { error: '当前状态无法确认归还', code: 400 };
 
-  db.prepare(`UPDATE borrow_records SET status = 'completed', returned_at = CURRENT_TIMESTAMP WHERE id = ?`)
-    .run(record.id);
+    db.prepare(`UPDATE borrow_records SET status = 'completed', returned_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .run(rid);
+    db.prepare("UPDATE cards SET status = 'available' WHERE id = ?").run(record.card_id);
 
-  // 恢复卡带状态
-  db.prepare("UPDATE cards SET status = 'available' WHERE id = ?").run(record.card_id);
+    sendMessage(record.applicant_id, 'borrow_completed', '借阅完成',
+      `持有人已确认收到卡带，借阅流程完成！`, rid, db);
 
-  // 通知申请人
-  sendMessage(record.applicant_id, 'borrow_completed', '借阅完成',
-    `持有人已确认收到卡带，借阅流程完成！`, record.id);
+    return { ok: true };
+  })(req.params.id, req.user.id);
 
+  if (txResult.error) return res.status(txResult.code).json({ error: txResult.error });
   res.json({ success: true });
 });
 

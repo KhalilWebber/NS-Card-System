@@ -37,5 +37,15 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`\n🎮 NS 卡带互借系统后端已启动`);
   console.log(`   访问地址: http://localhost:${PORT}`);
-  console.log(`   API 文档: http://localhost:${PORT}/api/health\n`);
+  console.log(`   API 文档: http://localhost:${PORT}/api/health`);
+
+  // 定时任务：自动超时处理
+  // - pending 48h 未处理自动取消（BR-02）
+  // - pending 剩余 <1h 提醒持有人
+  // - agreed 7 天未交付自动取消（BR-06）
+  // 启动时先跑一次清历史，之后每 5 分钟一次
+  const cron = require('./cron');
+  console.log(`   定时任务: 已挂载 (每 5 分钟扫描)\n`);
+  cron.runAll();
+  setInterval(cron.runAll, 5 * 60 * 1000);
 });
