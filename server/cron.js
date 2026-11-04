@@ -136,17 +136,105 @@ function cancelExpiredAgreedApps() {
   }
 }
 
+// ========= 任务 4：borrowed 超 30 天提醒借用人 + 持有人 =========
+// 每 30 分钟跑一次，只提醒一次（messages NOT EXISTS 去重）
+// 规则：borrowed_at 距今 > 30 天
+function remindBorrowedOverdue() {
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+  const tx = db.transaction(() => {
+    const candidates = db.prepare(
+      `SELECT br.id, br.applicant_id, br.owner_id
+       FROM borrow_records br
+       WHERE br.status = 'borrowed'
+         AND br.delivered_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM messages m
+           WHERE m.related_id = br.id AND m.type = 'borrow_overdue'
+         )`
+    ).all(thirtyDaysAgo);
+
+    candidates.forEach(r => {
+      sendMessage(r.applicant_id, 'borrow_overdue', '卡带借用已超 30 天，请归还',
+        `这张卡带已借用超过 30 天，如已用完请在"我的借阅"发起归还申请。`, r.id, db);
+      sendMessage(r.owner_id, 'borrow_overdue', '卡带借出超 30 天提醒',
+        `你借出的卡带已超过 30 天未归还，可主动联系借用人确认情况。`, r.id, db);
+    });
+
+    return candidates.length;
+  });
+
+  try {
+    const n = tx();
+    if (n > 0) console.log(`[cron] 已提醒 ${n} 条借用超 30 天的记录`);
+    return n;
+  } catch (e) {
+    console.error('[cron] remindBorrowedOverdue 失败:', e.message);
+    return 0;
+  }
+}
+
+// ========= 任务 5：borrowed 超 90 天自动关闭 =========
+// 每 30 分钟跑一次；卡带恢复 available。
+// 用 'cancelled' 状态（不扩新状态，避免前端状态映射不兼容）。
+// 消息 type 用 borrow_auto_closed 让前端有机会差异化展示。
+function closeBorrowedAfterNinetyDays() {
+  const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+
+  const tx = db.transaction(() => {
+    const overdue = db.prepare(
+      `SELECT id, applicant_id, owner_id, card_id FROM borrow_records
+       WHERE status = 'borrowed' AND delivered_at < ?`
+    ).all(ninetyDaysAgo);
+
+    db.prepare(
+      `UPDATE borrow_records SET status = 'cancelled'
+       WHERE status = 'borrowed' AND delivered_at < ?`
+    ).run(ninetyDaysAgo);
+
+    // 恢复卡带
+    const cardIds = [...new Set(overdue.map(r => r.card_id))];
+    if (cardIds.length) {
+      const placeholders = cardIds.map(() => '?').join(',');
+      db.prepare(`UPDATE cards SET status = 'available' WHERE id IN (${placeholders})`)
+        .run(...cardIds);
+    }
+
+    overdue.forEach(r => {
+      sendMessage(r.applicant_id, 'borrow_auto_closed', '借用已自动关闭',
+        `卡带借出超过 90 天未归还，系统已自动关闭本次借阅并将卡带恢复可借状态。`, r.id, db);
+      sendMessage(r.owner_id, 'borrow_auto_closed', '借用已自动关闭',
+        `卡带借出超过 90 天未归还，系统已自动关闭本次借阅，卡带恢复可借。`, r.id, db);
+    });
+
+    return overdue.length;
+  });
+
+  try {
+    const n = tx();
+    if (n > 0) console.log(`[cron] 已自动关闭 ${n} 条超 90 天的借用记录`);
+    return n;
+  } catch (e) {
+    console.error('[cron] closeBorrowedAfterNinetyDays 失败:', e.message);
+    return 0;
+  }
+}
+
 // ========= 手动触发入口（用于测试） =========
 // node -e "require('./cron').runAll()"
 function runAll() {
   cancelExpiredPendingApps();
   remindPendingExpiringSoon();
   cancelExpiredAgreedApps();
+  remindBorrowedOverdue();
+  closeBorrowedAfterNinetyDays();
 }
 
 module.exports = {
   cancelExpiredPendingApps,
   remindPendingExpiringSoon,
   cancelExpiredAgreedApps,
+  remindBorrowedOverdue,
+  closeBorrowedAfterNinetyDays,
   runAll,
 };

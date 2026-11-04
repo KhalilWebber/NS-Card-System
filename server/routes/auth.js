@@ -3,15 +3,29 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const db = require('../db');
 const { signToken, auth } = require('../middleware/auth');
+const {
+  registerLimiter, loginLimiter, denyInProduction,
+  validatePassword, IS_PROD,
+} = require('../middleware/security');
 
 const router = express.Router();
 
+// 生产环境禁用邀请码在线生成，统一通过 seed.js 预生成
+if (IS_PROD) {
+  router.post('/generate-invite', denyInProduction);
+}
+
 // 注册（需要邀请码）
-router.post('/register', (req, res) => {
+router.post('/register', registerLimiter, (req, res) => {
   const { username, password, nickname, park_id, invite_code } = req.body;
 
   if (!username || !password || !nickname || !invite_code) {
     return res.status(400).json({ error: '缺少必要参数' });
+  }
+
+  const pwdErr = validatePassword(password);
+  if (pwdErr) {
+    return res.status(400).json({ error: pwdErr });
   }
 
   // 检查邀请码
@@ -46,7 +60,7 @@ router.post('/register', (req, res) => {
 });
 
 // 登录
-router.post('/login', (req, res) => {
+router.post('/login', loginLimiter, (req, res) => {
   const { username, password } = req.body;
 
   if (!username || !password) {
