@@ -100,8 +100,8 @@ router.get('/me', auth, (req, res) => {
 // 更新用户资料
 router.put('/me', auth, (req, res) => {
   const { nickname, park_id } = req.body;
-  db.prepare('UPDATE users SET nickname = COALESCE(?, nickname), park_id = ? WHERE id = ?')
-    .run(nickname, park_id || null, req.user.id);
+  db.prepare('UPDATE users SET nickname = COALESCE(?, nickname), park_id = COALESCE(?, park_id) WHERE id = ?')
+    .run(nickname ?? null, park_id ?? null, req.user.id);
 
   const user = db.prepare(
     `SELECT u.id, u.username, u.nickname, u.park_id, p.name as park_name

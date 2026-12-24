@@ -40,12 +40,19 @@ router.post('/request', auth, (req, res) => {
     // 已借出 = 明确拒绝；否则（available）允许，BR-01 允许多 pending
     if (card.status === 'borrowed') return { error: '卡带已被借出', code: 400 };
 
+    // 已有 agreed / delivering / borrowed / return_pending 记录时，不再接受新申请。
+    // 这样可以保留“多份 pending 竞争”，但一张卡只能有一个已同意的进行中借阅。
+    const active = db.prepare(
+      "SELECT 1 FROM borrow_records WHERE card_id = ? AND status IN ('agreed', 'delivering', 'borrowed', 'return_pending') LIMIT 1"
+    ).get(cardId);
+    if (active) return { error: '该卡带已有进行中的借阅', code: 400 };
+
     const pending = db.prepare(
       "SELECT * FROM borrow_records WHERE card_id = ? AND applicant_id = ? AND status IN ('pending', 'agreed', 'delivering', 'borrowed', 'return_pending')"
     ).get(cardId, userId);
     if (pending) return { error: '你已经申请过这张卡带', code: 400 };
 
-    const expireAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+    const expireAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString();
     const result = db.prepare(
       `INSERT INTO borrow_records (card_id, applicant_id, owner_id, initial_message, expire_at)
        VALUES (?, ?, ?, ?, ?)`
@@ -83,6 +90,18 @@ router.post('/:id/agree', auth, (req, res) => {
     if (record.owner_id !== ownerId) return { error: '无权操作', code: 403 };
     if (record.status !== 'pending') return { error: '当前状态无法同意', code: 400 };
 
+    // 防御性守卫：同一卡带已有其他 agreed/借出中的记录时，不允许再同意第二份。
+    const activeOther = db.prepare(
+      "SELECT 1 FROM borrow_records WHERE card_id = ? AND id != ? AND status IN ('agreed', 'delivering', 'borrowed', 'return_pending') LIMIT 1"
+    ).get(record.card_id, rid);
+    if (activeOther) return { error: '该卡带已有进行中的借阅', code: 400 };
+
+    // 先记录本次被取消的 pending，只对这些记录发通知，
+    // 避免历史 cancelled 记录被重复通知。
+    const pendingOthers = db.prepare(
+      "SELECT id, applicant_id FROM borrow_records WHERE card_id = ? AND id != ? AND status = 'pending'"
+    ).all(record.card_id, rid);
+
     // 同意主申请
     db.prepare("UPDATE borrow_records SET status = 'agreed', agreed_at = CURRENT_TIMESTAMP WHERE id = ?")
       .run(rid);
@@ -92,11 +111,7 @@ router.post('/:id/agree', auth, (req, res) => {
       "UPDATE borrow_records SET status = 'cancelled' WHERE card_id = ? AND id != ? AND status = 'pending'"
     ).run(record.card_id, rid);
 
-    // 给被失效的申请人发通知（注意：better-sqlite3 的 run().changes 是受影响行数）
-    const victims = db.prepare(
-      "SELECT id, applicant_id FROM borrow_records WHERE card_id = ? AND id != ? AND status = 'cancelled'"
-    ).all(record.card_id, rid);
-    victims.forEach(v => {
+    pendingOthers.forEach(v => {
       sendMessage(v.applicant_id, 'borrow_cancelled', '借阅申请已取消',
         `持有人已同意了另一份申请，你的申请自动取消。`, v.id, db);
     });
@@ -105,7 +120,7 @@ router.post('/:id/agree', auth, (req, res) => {
     sendMessage(record.applicant_id, 'borrow_agreed', '借阅申请已同意',
       `持有人同意了你的借阅申请，快去联系交付吧！`, rid, db);
 
-    return { affectedOthers: competitors.changes || victims.length };
+    return { affectedOthers: competitors.changes || pendingOthers.length };
   })(recordId, req.user.id);
 
   if (txResult.error) return res.status(txResult.code).json({ error: txResult.error });
@@ -137,6 +152,15 @@ router.post('/:id/confirm-deliver', auth, (req, res) => {
     if (!record) return { error: '记录不存在', code: 404 };
     if (![record.applicant_id, record.owner_id].includes(uid)) return { error: '无权操作', code: 403 };
     if (!['agreed', 'delivering'].includes(record.status)) return { error: '当前状态无法确认交付', code: 400 };
+
+    // 防御性守卫：卡带已借出，或同一卡还有另一份进行中记录时，不允许再交付。
+    const card = db.prepare('SELECT status FROM cards WHERE id = ?').get(record.card_id);
+    if (!card) return { error: '卡带不存在', code: 404 };
+    if (card.status === 'borrowed') return { error: '卡带已被借出', code: 400 };
+    const activeOther = db.prepare(
+      "SELECT 1 FROM borrow_records WHERE card_id = ? AND id != ? AND status IN ('agreed', 'delivering', 'borrowed', 'return_pending') LIMIT 1"
+    ).get(record.card_id, rid);
+    if (activeOther) return { error: '该卡带已有进行中的借阅', code: 400 };
 
     db.prepare(`UPDATE borrow_records SET status = 'borrowed', delivered_at = CURRENT_TIMESTAMP WHERE id = ?`)
       .run(rid);

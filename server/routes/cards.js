@@ -104,8 +104,8 @@ router.put('/:id', auth, (req, res) => {
   }
 
   const { title, image_url } = req.body;
-  db.prepare('UPDATE cards SET title = COALESCE(?, title), image_url = ? WHERE id = ?')
-    .run(title, image_url || null, card.id);
+  db.prepare('UPDATE cards SET title = COALESCE(?, title), image_url = COALESCE(?, image_url) WHERE id = ?')
+    .run(title, image_url ?? null, card.id);
 
   res.json({ success: true });
 });
@@ -121,6 +121,14 @@ router.delete('/:id', auth, (req, res) => {
   }
   if (card.status === 'borrowed') {
     return res.status(400).json({ error: '卡带正在借出，无法删除' });
+  }
+  // 外键会阻止删除仍有借阅记录的卡带；先在业务层给出明确 400，
+  // 避免将约束错误暴露成 500。历史记录同样保留，避免删除后借阅详情失效。
+  const hasBorrowRecords = db.prepare(
+    'SELECT 1 FROM borrow_records WHERE card_id = ? LIMIT 1'
+  ).get(card.id);
+  if (hasBorrowRecords) {
+    return res.status(400).json({ error: '卡带存在借阅记录，无法删除' });
   }
 
   db.prepare('DELETE FROM cards WHERE id = ?').run(card.id);

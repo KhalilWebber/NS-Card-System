@@ -59,18 +59,27 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: '服务器内部错误' });
 });
 
-app.listen(PORT, () => {
-  console.log(`\n🎮 NS 卡带互借系统后端已启动`);
-  console.log(`   访问地址: http://localhost:${PORT}`);
-  console.log(`   API 文档: http://localhost:${PORT}/api/health`);
+function startServer(port = PORT) {
+  return app.listen(port, () => {
+    console.log(`\n🎮 NS 卡带互借系统后端已启动`);
+    console.log(`   访问地址: http://localhost:${port}`);
+    console.log(`   API 文档: http://localhost:${port}/api/health`);
 
-  // 定时任务：自动超时处理
-  // - pending 48h 未处理自动取消（BR-02）
-  // - pending 剩余 <1h 提醒持有人
-  // - agreed 7 天未交付自动取消（BR-06）
-  // 启动时先跑一次清历史，之后每 5 分钟一次
-  const cron = require('./cron');
-  console.log(`   定时任务: 已挂载 (每 5 分钟扫描)\n`);
-  cron.runAll();
-  setInterval(cron.runAll, 5 * 60 * 1000);
-});
+    // 定时任务：自动超时处理
+    // - pending 48h 未处理自动取消（BR-02）
+    // - pending 剩余 <1h 提醒持有人
+    // - agreed 7 天未交付自动取消（BR-06）
+    // 启动时先跑一次清历史，之后每 5 分钟一次
+    const cron = require('./cron');
+    console.log(`   定时任务: 已挂载 (每 5 分钟扫描)\n`);
+    cron.runAll();
+    setInterval(cron.runAll, 5 * 60 * 1000);
+  });
+}
+
+if (require.main === module) {
+  startServer(PORT);
+}
+
+// 导出 app，供自动化测试以临时端口启动；直接 `node index.js` 时行为不变
+module.exports = app;

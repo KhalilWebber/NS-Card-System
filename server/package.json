@@ -6,7 +6,10 @@
   "scripts": {
     "start": "node index.js",
     "dev": "node --watch index.js",
-    "seed": "node seed.js"
+    "seed": "node seed.js",
+    "test": "node tests/api_tests.js && node tests/cron_tests.js",
+    "test:api": "node tests/api_tests.js",
+    "test:cron": "node tests/cron_tests.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
